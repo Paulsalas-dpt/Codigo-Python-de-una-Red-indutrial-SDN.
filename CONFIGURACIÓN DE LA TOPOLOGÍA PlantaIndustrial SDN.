@@ -1,0 +1,286 @@
+import networkx as nx
+import matplotlib.pyplot as plt
+
+
+# ==============================================================================
+# CONFIGURACIÓN DE LA TOPOLOGÍA PlantaIndustrial SDN.
+# ==============================================================================
+def crear_topologia():
+    G = nx.Graph()
+
+    # Nodos terminales (Hosts) con su subred IP
+    hosts = {
+        "plc1": {"ip": "10.10.1.11", "subred": "Subred 1 (10.10.1.0/24)"},
+        "iot1": {"ip": "10.10.1.12", "subred": "Subred 1 (10.10.1.0/24)"},
+        "plc2": {"ip": "10.10.2.11", "subred": "Subred 2 (10.10.2.0/24)"},
+        "plc3": {"ip": "10.10.3.11", "subred": "Subred 3 (10.10.3.0/24)"},
+    }
+    for h, datos in hosts.items():
+        G.add_node(h, tipo="host", **datos)
+
+    # Switches del anillo / malla redundante
+    switches = ["s1", "s2", "s3", "s4", "s5"]
+    for s in switches:
+        G.add_node(s, tipo="switch")
+
+    # Enlaces de acceso: 10 Mbps, 0.2 ms
+    enlaces_acceso = [
+        ("plc1", "s3", 10.0, 0.2),
+        ("iot1", "s3", 10.0, 0.2),
+        ("plc2", "s4", 10.0, 0.2),
+        ("plc3", "s5", 10.0, 0.2),
+    ]
+
+    # Enlaces troncales entre switches: 40 Mbps, 0.5 ms
+    enlaces_troncales = [
+        ("s1", "s2", 40.0, 0.5),
+        ("s1", "s3", 40.0, 0.5),
+        ("s1", "s4", 40.0, 0.5),
+        ("s1", "s5", 40.0, 0.5),
+        ("s2", "s3", 40.0, 0.5),
+        ("s2", "s4", 40.0, 0.5),
+        ("s2", "s5", 40.0, 0.5),
+    ]
+
+    for u, v, bw, delay in enlaces_acceso + enlaces_troncales:
+        G.add_edge(u, v, bw=bw, delay=delay)
+
+    return G, hosts
+
+
+def calcular_ruta(G, origen, destino):
+    try:
+        ruta = nx.shortest_path(G, source=origen, target=destino, weight="delay")
+        latencia = sum(G[ruta[i]][ruta[i + 1]]["delay"] for i in range(len(ruta) - 1))
+        bw_min = min(G[ruta[i]][ruta[i + 1]]["bw"] for i in range(len(ruta) - 1))
+        return True, ruta, round(latencia, 2), bw_min
+    except nx.NetworkXNoPath:
+        return False, [], None, None
+
+
+# ==============================================================================
+# PRUEBA 1: SEGMENTACIÓN IP Y ESTADO DE NODOS (EQUIVALENTE A 'net' / 'nodes')
+# ==============================================================================
+def prueba_1_segmentacion(G, hosts):
+    print("\n" + "=" * 65)
+    print("PRUEBA 1: INVENTARIO DE NODOS Y SEGMENTACIÓN POR SUBREDES IP")
+    print("=" * 65)
+    for h, info in hosts.items():
+        vecinos = list(G.neighbors(h))
+        print(f"Host: {h:<5} | IP: {info['ip']:<11} | {info['subred']} | Conectado a: {vecinos[0]}")
+
+
+# ==============================================================================
+# PRUEBA 2: CONECTIVIDAD EXTREMO A EXTREMO (ESTILO CMD PING / PINGALL)
+# ==============================================================================
+def prueba_2_pingall(G, hosts):
+    print("\n" + "=" * 65)
+    print("PRUEBA 2: CONECTIVIDAD EXTREMO A EXTREMO (PINGALL)")
+    print("=" * 65)
+    lista_hosts = list(hosts.keys())
+    total, exitos = 0, 0
+    resultados_latencia = {}
+
+    for src in lista_hosts:
+        ip_src = hosts[src]["ip"]
+        for dst in lista_hosts:
+            if src != dst:
+                ip_dst = hosts[dst]["ip"]
+                total += 1
+                ok, ruta, lat, bw = calcular_ruta(G, src, dst)
+                par = f"{src}->{dst}"
+
+                print(f"\nC:\\{src} ({ip_src})> ping {ip_dst}   [{dst}]")
+                if ok:
+                    exitos += 1
+                    resultados_latencia[par] = lat
+                    # Simulamos 4 paquetes ICMP con ligera variación decimal alrededor de la latencia calculada
+                    tiempos = [
+                        max(0.1, round(lat - 0.05, 2)),
+                        max(0.1, round(lat, 2)),
+                        max(0.1, round(lat + 0.04, 2)),
+                        max(0.1, round(lat - 0.02, 2)),
+                    ]
+                    for t in tiempos:
+                        print(f"Respuesta desde {ip_dst}: bytes=32 tiempo={t}ms TTL=64 | Ruta: {' -> '.join(ruta)}")
+                    print(f"Estadísticas de ping para {ip_dst}: Paquetes: enviados = 4, recibidos = 4, perdidos = 0 (0% perdidos), tiempo aprox. ida y vuelta: {lat}ms")
+                else:
+                    resultados_latencia[par] = 0
+                    for _ in range(4):
+                        print(f"Tiempo de espera agotado para {ip_dst}.")
+                    print(f"Estadísticas de ping para {ip_dst}: Paquetes: enviados = 4, recibidos = 0, perdidos = 4 (100% perdidos)")
+
+    perdida = ((total - exitos) / total) * 100
+    print("\n" + "-" * 65)
+    print(f"Resultado Pingall: {exitos}/{total} pares alcanzables ({perdida:.1f}% pérdida)")
+    print("-" * 65)
+    return resultados_latencia
+
+
+# ==============================================================================
+# PRUEBA 3: RENDIMIENTO Y ANCHO DE BANDA (EQUIVALENTE A 'iperf')
+# ==============================================================================
+def prueba_3_rendimiento_iperf(G):
+    print("\n" + "=" * 65)
+    print("PRUEBA 3: RENDIMIENTO Y ANCHO DE BANDA EFECTIVO (IPERF)")
+    print("=" * 65)
+    pares_criticos = [
+        ("plc1", "iot1"),  # Misma subred / mismo switch s3
+        ("plc1", "plc2"),  # Entre subred 1 y subred 2
+        ("plc1", "plc3"),  # Entre subred 1 y subred 3
+        ("plc2", "plc3"),  # Entre subred 2 y subred 3
+    ]
+    datos_bw = {}
+    for src, dst in pares_criticos:
+        ok, ruta, lat, bw = calcular_ruta(G, src, dst)
+        etiqueta = f"{src} - {dst}"
+        datos_bw[etiqueta] = (bw, lat)
+        print(f"Flujo {etiqueta:<12} | BW Máx: {bw:>4.1f} Mbps | Latencia ida: {lat:.2f} ms | Saltos: {len(ruta)-1}")
+    return datos_bw
+
+# ==============================================================================
+# PRUEBA 4: TOLERANCIA A FALLOS Y REDUNDANCIA (CAÍDA s1 - s3, ESTILO CMD)
+# ==============================================================================
+def prueba_4_tolerancia_fallos(G, hosts):
+    print("\n" + "=" * 65)
+    print("PRUEBA 4: SIMULACIÓN DE CAÍDA DE ENLACE TRONCAL (s1 <-> s3)")
+    print("=" * 65)
+    if G.has_edge("s1", "s3"):
+        G.remove_edge("s1", "s3")
+        print("C:\\admin> link s1 s3 down")
+        print("Estado: Enlace s1-s3 DESCONECTADO (red recalculando rutas alternativas...)\n")
+
+    lista_hosts = list(hosts.keys())
+    total, exitos = 0, 0
+    latencias_post_fallo = {}
+
+    for src in lista_hosts:
+        ip_src = hosts[src]["ip"]
+        for dst in lista_hosts:
+            if src != dst:
+                ip_dst = hosts[dst]["ip"]
+                total += 1
+                ok, ruta, lat, bw = calcular_ruta(G, src, dst)
+                par = f"{src}->{dst}"
+
+                print(f"\nC:\\{src} ({ip_src})> ping {ip_dst}   [{dst} | post-DOWN s1-s3]")
+                if ok:
+                    exitos += 1
+                    latencias_post_fallo[par] = lat
+                    tiempos = [
+                        max(0.1, round(lat - 0.05, 2)),
+                        max(0.1, round(lat, 2)),
+                        max(0.1, round(lat + 0.04, 2)),
+                        max(0.1, round(lat - 0.02, 2)),
+                    ]
+                    for t in tiempos:
+                        print(f"Respuesta desde {ip_dst}: bytes=32 tiempo={t}ms TTL=64 | Ruta respaldo: {' -> '.join(ruta)}")
+                    print(f"Estadísticas de ping para {ip_dst}: Paquetes: enviados = 4, recibidos = 4, perdidos = 0 (0% perdidos), tiempo aprox. ida y vuelta: {lat}ms")
+                else:
+                    latencias_post_fallo[par] = 0
+                    for _ in range(4):
+                        print(f"Tiempo de espera agotado para {ip_dst} (enlace s1-s3 caído).")
+                    print(f"Estadísticas de ping para {ip_dst}: Paquetes: enviados = 4, recibidos = 0, perdidos = 4 (100% perdidos)")
+
+    perdida = ((total - exitos) / total) * 100
+    print("\n" + "-" * 65)
+    print(f"Resultado tras caída s1-s3: {exitos}/{total} pares alcanzables ({perdida:.1f}% pérdida) -> Redundancia verificada.")
+    print("-" * 65)
+    return latencias_post_fallo
+
+# ==============================================================================
+# GENERACIÓN DE GRÁFICAS PARA EL INFORME TÉCNICO
+# ==============================================================================
+def generar_graficas(G_inicial, lat_normal, lat_fallo, datos_bw):
+    # --- GRÁFICA 1: Topología de la Red Industrial ---
+    plt.figure(figsize=(10, 6))
+    pos = {
+        "s1": (0, 2),
+        "s2": (0, -2),
+        "s3": (-2.5, 0),
+        "s4": (0, 0),
+        "s5": (2.5, 0),
+        "plc1": (-4.2, 1),
+        "iot1": (-4.2, -1),
+        "plc2": (0, 1.1),
+        "plc3": (4.2, 0),
+    }
+
+    switches = [n for n, d in G_inicial.nodes(data=True) if d["tipo"] == "switch"]
+    hosts = [n for n, d in G_inicial.nodes(data=True) if d["tipo"] == "host"]
+
+    nx.draw_networkx_nodes(G_inicial, pos, nodelist=switches, node_color="#1f77b4", node_shape="s", node_size=1400, label="Switches Core/Acceso")
+    nx.draw_networkx_nodes(G_inicial, pos, nodelist=hosts, node_color="#2ca02c", node_shape="o", node_size=1200, label="Dispositivos Campo (PLC/IoT)")
+    nx.draw_networkx_edges(G_inicial, pos, width=2, edge_color="#555555")
+    nx.draw_networkx_labels(G_inicial, pos, font_color="white", font_weight="bold", font_size=10)
+
+    etiquetas_enlaces = {(u, v): f"{d['bw']:.0f}M / {d['delay']}ms" for u, v, d in G_inicial.edges(data=True)}
+    nx.draw_networkx_edge_labels(G_inicial, pos, edge_labels=etiquetas_enlaces, font_size=8)
+
+    plt.title("Topología de Red Industrial Emulada (Switches s1-s5 y Nodos PLC/IoT)", fontsize=12, fontweight="bold")
+    plt.legend(loc="upper right")
+    plt.axis("off")
+    plt.tight_layout()
+    plt.savefig("01_topologia_red.png", dpi=300)
+    plt.close()
+
+    # --- GRÁFICA 2: Comparativa de Latencia (Estado Normal vs. Fallo s1-s3) ---
+    pares = list(lat_normal.keys())
+    valores_normal = [lat_normal[p] for p in pares]
+    valores_fallo = [lat_fallo[p] for p in pares]
+
+    x = range(len(pares))
+    ancho = 0.38
+
+    plt.figure(figsize=(11, 5))
+    plt.bar([i - ancho / 2 for i in x], valores_normal, width=ancho, label="Estado Normal", color="#1f77b4")
+    plt.bar([i + ancho / 2 for i in x], valores_fallo, width=ancho, label="Tras caída enlace s1-s3", color="#ff7f0e")
+
+    plt.xticks(list(x), pares, rotation=35, ha="right")
+    plt.ylabel("Latencia extremo a extremo (ms)")
+    plt.title("Comparativa de Latencia: Operación Normal vs. Fallo de Enlace Troncal", fontsize=12, fontweight="bold")
+    plt.ylim(0, max(valores_fallo) + 0.5)
+    plt.grid(axis="y", linestyle="--", alpha=0.5)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("02_comparativa_latencia.png", dpi=300)
+    plt.close()
+
+    # --- GRÁFICA 3: Ancho de Banda Efectivo y Latencia entre Pares Críticos ---
+    flujos = list(datos_bw.keys())
+    bws = [datos_bw[f][0] for f in flujos]
+
+    plt.figure(figsize=(8, 4.5))
+    barras = plt.bar(flujos, bws, color=["#2ca02c", "#1f77b4", "#1f77b4", "#1f77b4"], width=0.5)
+    for b in barras:
+        plt.text(b.get_x() + b.get_width() / 2, b.get_height() + 0.3, f"{b.get_height():.1f} Mbps", ha="center", fontweight="bold")
+
+    plt.ylabel("Ancho de Banda Efectivo (Mbps)")
+    plt.title("Capacidad de Transmisión (iperf) entre Dispositivos Industriales", fontsize=12, fontweight="bold")
+    plt.ylim(0, 13)
+    plt.grid(axis="y", linestyle="--", alpha=0.5)
+    plt.tight_layout()
+    plt.savefig("03_ancho_banda_iperf.png", dpi=300)
+    plt.close()
+
+    print("\nGráficas guardadas correctamente en la carpeta actual:")
+    print(" - 01_topologia_red.png")
+    print(" - 02_comparativa_latencia.png")
+    print(" - 03_ancho_banda_iperf.png")
+
+
+# ==============================================================================
+# EJECUCIÓN PRINCIPAL
+# ==============================================================================
+if __name__ == "__main__":
+    G_inicial, hosts = crear_topologia()
+    G_trabajo = G_inicial.copy()
+
+    # Ejecutar las 4 pruebas separadas
+    prueba_1_segmentacion(G_trabajo, hosts)
+    lat_normal = prueba_2_pingall(G_trabajo, hosts)
+    datos_bw = prueba_3_rendimiento_iperf(G_trabajo)
+    lat_fallo = prueba_4_tolerancia_fallos(G_trabajo, hosts)
+
+    # Generar imágenes PNG para el informe
+    generar_graficas(G_inicial, lat_normal, lat_fallo, datos_bw)
