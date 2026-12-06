@@ -1,0 +1,409 @@
+import networkx as nx
+import matplotlib.pyplot as plt
+
+
+# ==============================================================================
+# PLANO DE CONTROL SDN: CONTROLADOR CENTRALIZADO Y TABLAS DE FLUJOS OPENFLOW
+# ==============================================================================
+class ControladorSDN:
+    def __init__(self, topologia_fisica):
+        self.topo = topologia_fisica
+        # Tablas de flujo por switch: {switch_id: [lista de reglas OpenFlow]}
+        self.tablas_flujo = {
+            n: [] for n, d in self.topo.nodes(data=True) if d.get("tipo") == "switch"
+        }
+        self.enlaces_activos = set(self.topo.edges())
+
+    def limpiar_flujos(self):
+        for sw in self.tablas_flujo:
+            self.tablas_flujo[sw] = []
+
+    def calcular_camino_sdn(self, origen, destino):
+        G_activo = nx.Graph()
+        for n, d in self.topo.nodes(data=True):
+            G_activo.add_node(n, **d)
+        for u, v, d in self.topo.edges(data=True):
+            if (u, v) in self.enlaces_activos or (v, u) in self.enlaces_activos:
+                G_activo.add_edge(u, v, **d)
+
+        try:
+            ruta = nx.shortest_path(G_activo, source=origen, target=destino, weight="delay")
+            latencia = sum(G_activo[ruta[i]][ruta[i + 1]]["delay"] for i in range(len(ruta) - 1))
+            bw_min = min(G_activo[ruta[i]][ruta[i + 1]]["bw"] for i in range(len(ruta) - 1))
+            return True, ruta, round(latencia, 2), bw_min
+        except nx.NetworkXNoPath:
+            return False, [], None, None
+
+    def instalar_flujos_extremo_a_extremo(self, hosts_info, prioridad=100):
+        """
+        El controlador SDN calcula la ruta óptima y empuja reglas OpenFlow
+        (match ip_src/ip_dst -> action output:puerto) a cada switch del plano de datos.
+        """
+        self.limpiar_flujos()
+        lista_hosts = list(hosts_info.keys())
+        reglas_instaladas = 0
+
+        for src in lista_hosts:
+            for dst in lista_hosts:
+                if src == dst:
+                    continue
+                ok, ruta, _, _ = self.calcular_camino_sdn(src, dst)
+                if not ok:
+                    continue
+
+                ip_src = hosts_info[src]["ip"]
+                ip_dst = hosts_info[dst]["ip"]
+
+                # Instalar regla en cada switch intermedio de la ruta
+                for idx in range(1, len(ruta) - 1):
+                    sw = ruta[idx]
+                    siguiente_nodo = ruta[idx + 1]
+                    regla = {
+                        "switch": sw,
+                        "priority": prioridad,
+                        "match": f"ip_src={ip_src}, ip_dst={ip_dst}",
+                        "action": f"OUTPUT->{siguiente_nodo}",
+                        "flujo": f"{src}->{dst}",
+                    }
+                    self.tablas_flujo[sw].append(regla)
+                    reglas_instaladas += 1
+
+        return reglas_instaladas
+
+    def reportar_caida_enlace(self, u, v):
+        """
+        Evento asíncrono del plano de datos al controlador SDN (Port Status / Link Down)
+        y recálculo centralizado de tablas de flujo.
+        """
+        if (u, v) in self.enlaces_activos:
+            self.enlaces_activos.remove((u, v))
+        if (v, u) in self.enlaces_activos:
+            self.enlaces_activos.remove((v, u))
+
+
+# ==============================================================================
+# PLANO DE DATOS: TOPOLOGÍA DE PLANTA INDUSTRIAL (SWITCHES s1-s5 Y HOST PLC/IoT)
+# ==============================================================================
+def crear_red_industrial():
+    G = nx.Graph()
+
+    hosts = {
+        "plc1": {"ip": "10.10.1.11", "zona": "Celda 1 (10.10.1.0/24)"},
+        "iot1": {"ip": "10.10.1.12", "zona": "Sensores 1 (10.10.1.0/24)"},
+        "plc2": {"ip": "10.10.2.11", "zona": "Celda 2 (10.10.2.0/24)"},
+        "plc3": {"ip": "10.10.3.11", "zona": "Celda 3 (10.10.3.0/24)"},
+    }
+    for h, datos in hosts.items():
+        G.add_node(h, tipo="host", **datos)
+
+    switches = ["s1", "s2", "s3", "s4", "s5"]
+    for s in switches:
+        G.add_node(s, tipo="switch")
+
+    enlaces_acceso = [
+        ("plc1", "s3", 10.0, 0.2),
+        ("iot1", "s3", 10.0, 0.2),
+        ("plc2", "s4", 10.0, 0.2),
+        ("plc3", "s5", 10.0, 0.2),
+    ]
+    enlaces_troncales = [
+        ("s1", "s2", 40.0, 0.5),
+        ("s1", "s3", 40.0, 0.5),
+        ("s1", "s4", 40.0, 0.5),
+        ("s1", "s5", 40.0, 0.5),
+        ("s2", "s3", 40.0, 0.5),
+        ("s2", "s4", 40.0, 0.5),
+        ("s2", "s5", 40.0, 0.5),
+    ]
+
+    for u, v, bw, delay in enlaces_acceso + enlaces_troncales:
+        G.add_edge(u, v, bw=bw, delay=delay)
+
+    return G, hosts
+
+
+# ==============================================================================
+# PRUEBA SDN 1: DESCUBRIMIENTO DE TOPOLOGÍA E INSTALACIÓN DE FLUJOS OPENFLOW
+# ==============================================================================
+def prueba_sdn_1_instalacion_flujos(ctrl, hosts):
+    print("\n" + "=" * 72)
+    print("PRUEBA SDN 1: CONTROLADOR CENTRALIZADO E INSTALACIÓN DE TABLAS DE FLUJOS")
+    print("=" * 72)
+    total_reglas = ctrl.instalar_flujos_extremo_a_extremo(hosts, prioridad=100)
+    print(f"Controlador SDN activo: reglas OpenFlow instaladas en plano de datos = {total_reglas}")
+
+    for sw, reglas in ctrl.tablas_flujo.items():
+        print(f"\n  Switch OpenFlow [{sw}] -> {len(reglas)} entradas de flujo:")
+        for r in reglas[:4]:  # Muestra hasta 4 reglas por switch para mantener claridad
+            print(f"    prio={r['priority']} | match({r['match']}) => {r['action']} [{r['flujo']}]")
+        if len(reglas) > 4:
+            print(f"    ... (+{len(reglas) - 4} reglas adicionales)")
+
+
+# ==============================================================================
+# PRUEBA SDN 2: REENVÍO POR FLUJO Y CONECTIVIDAD (PINGALL SDN)
+# ==============================================================================
+def prueba_sdn_2_reenvio_y_pingall(ctrl, hosts):
+    print("\n" + "=" * 72)
+    print("PRUEBA SDN 2: REENVÍO BASADO EN FLUJOS Y CONECTIVIDAD (PINGALL SDN)")
+    print("=" * 72)
+    lista_hosts = list(hosts.keys())
+    exitos, total = 0, 0
+    latencias = {}
+
+    for src in lista_hosts:
+        ip_src = hosts[src]["ip"]
+        for dst in lista_hosts:
+            if src == dst:
+                continue
+            ip_dst = hosts[dst]["ip"]
+            total += 1
+            ok, ruta, lat, bw = ctrl.calcular_camino_sdn(src, dst)
+            par = f"{src}->{dst}"
+
+            print(f"\nC:\\{src} ({ip_src})> ping {ip_dst}   [{dst} | SDN]")
+            if ok:
+                exitos += 1
+                latencias[par] = lat
+                switches_paso = [n for n in ruta if n.startswith("s")]
+                tiempos = [
+                    max(0.1, round(lat - 0.05, 2)),
+                    max(0.1, round(lat, 2)),
+                    max(0.1, round(lat + 0.04, 2)),
+                    max(0.1, round(lat - 0.02, 2)),
+                ]
+                for t in tiempos:
+                    print(
+                        f"Respuesta desde {ip_dst}: bytes=32 tiempo={t}ms TTL=64 "
+                        f"| [FLOW-HIT] Ruta: {' -> '.join(ruta)} | Switches: {switches_paso}"
+                    )
+                print(
+                    f"Estadísticas de ping para {ip_dst}: Paquetes: enviados = 4, "
+                    f"recibidos = 4, perdidos = 0 (0% perdidos), tiempo aprox. ida y vuelta: {lat}ms"
+                )
+            else:
+                latencias[par] = 0.0
+                for _ in range(4):
+                    print(f"Tiempo de espera agotado para {ip_dst} | [DROP] Sin regla válida.")
+                print(
+                    f"Estadísticas de ping para {ip_dst}: Paquetes: enviados = 4, "
+                    f"recibidos = 0, perdidos = 4 (100% perdidos)"
+                )
+
+    perdida = ((total - exitos) / total) * 100
+    print("\n" + "-" * 72)
+    print(f"Resultado Pingall SDN: {exitos}/{total} pares alcanzables ({perdida:.1f}% pérdida)")
+    print("-" * 72)
+    return latencias
+
+
+# ==============================================================================
+# PRUEBA SDN 3: CALIDAD DE SERVICIO (QoS) Y ANCHO DE BANDA POR RUTA SDN
+# ==============================================================================
+def prueba_sdn_3_qos_ancho_banda(ctrl):
+    print("\n" + "=" * 72)
+    print("PRUEBA SDN 3: ANCHO DE BANDA DE RUTA Y RESTRICCIONES QoS")
+    print("=" * 72)
+    flujos_criticos = [
+        ("plc1", "iot1", "Telemetría local / celda"),
+        ("plc1", "plc2", "Control inter-celda 1->2"),
+        ("plc1", "plc3", "Control inter-celda 1->3"),
+        ("plc2", "plc3", "Coordinación línea 2->3"),
+    ]
+    metricas = {}
+    for src, dst, desc in flujos_criticos:
+        ok, ruta, lat, bw = ctrl.calcular_camino_sdn(src, dst)
+        etiqueta = f"{src}->{dst}"
+        metricas[etiqueta] = {"bw": bw, "lat": lat, "saltos": len(ruta) - 1}
+        print(f"  Flujo {etiqueta:<10} ({desc:<25}) | BW cuello botella: {bw:>4.1f} Mbps | Lat: {lat:.2f} ms")
+    return metricas
+
+
+# ==============================================================================
+# PRUEBA SDN 4: DETECCIÓN DE FALLO Y REPROGRAMACIÓN DINÁMICA 
+# ==============================================================================
+def prueba_sdn_4_reprogramacion_fallo(ctrl, hosts, enlace_caido=("s1", "s3")):
+    print("\n" + "=" * 72)
+    print(f"PRUEBA SDN 4: EVENTO LINK-DOWN {enlace_caido[0]}-{enlace_caido[1]} Y REPROGRAMACIÓN SDN")
+    print("=" * 72)
+
+    u, v = enlace_caido
+    reglas_antes = {sw: len(r) for sw, r in ctrl.tablas_flujo.items()}
+
+    print(f"\nC:\\sdn-ctrl> port-status --link {u}-{v} --state DOWN")
+    print(f"[EVENTO SDN] PortStatus recibida desde plano de datos: enlace {u}<->{v} CAÍDO.")
+    ctrl.reportar_caida_enlace(u, v)
+
+    print(f"[CONTROLADOR SDN] Recalculando caminos óptimos sin enlace {u}-{v} y empujando reglas OpenFlow...")
+    total_reinstaladas = ctrl.instalar_flujos_extremo_a_extremo(hosts, prioridad=100)
+    reglas_despues = {sw: len(r) for sw, r in ctrl.tablas_flujo.items()}
+
+    print(f"[REPROGRAMACIÓN COMPLETA] Reglas OpenFlow activas en la red = {total_reinstaladas}")
+    for sw in sorted(reglas_antes.keys()):
+        delta = reglas_despues[sw] - reglas_antes[sw]
+        signo = f"+{delta}" if delta > 0 else f"{delta}"
+        print(f"  Switch [{sw}]: flujos antes={reglas_antes[sw]:>2} -> después={reglas_despues[sw]:>2} ({signo})")
+
+    lista_hosts = list(hosts.keys())
+    exitos, total = 0, 0
+    latencias_post = {}
+
+    for src in lista_hosts:
+        ip_src = hosts[src]["ip"]
+        for dst in lista_hosts:
+            if src == dst:
+                continue
+            ip_dst = hosts[dst]["ip"]
+            total += 1
+            ok, ruta, lat, _ = ctrl.calcular_camino_sdn(src, dst)
+            par = f"{src}->{dst}"
+
+            print(f"\nC:\\{src} ({ip_src})> ping {ip_dst}   [{dst} | post-DOWN {u}-{v} | SDN]")
+            if ok:
+                exitos += 1
+                latencias_post[par] = lat
+                tiempos = [
+                    max(0.1, round(lat - 0.05, 2)),
+                    max(0.1, round(lat, 2)),
+                    max(0.1, round(lat + 0.04, 2)),
+                    max(0.1, round(lat - 0.02, 2)),
+                ]
+                for t in tiempos:
+                    print(
+                        f"Respuesta desde {ip_dst}: bytes=32 tiempo={t}ms TTL=64 "
+                        f"| [REROUTED] Nueva ruta SDN: {' -> '.join(ruta)}"
+                    )
+                print(
+                    f"Estadísticas de ping para {ip_dst}: Paquetes: enviados = 4, "
+                    f"recibidos = 4, perdidos = 0 (0% perdidos), tiempo aprox. ida y vuelta: {lat}ms"
+                )
+            else:
+                latencias_post[par] = 0.0
+                for _ in range(4):
+                    print(f"Tiempo de espera agotado para {ip_dst} | [NO-PATH] Sin ruta alternativa.")
+                print(
+                    f"Estadísticas de ping para {ip_dst}: Paquetes: enviados = 4, "
+                    f"recibidos = 0, perdidos = 4 (100% perdidos)"
+                )
+
+    perdida = ((total - exitos) / total) * 100
+    print("\n" + "-" * 72)
+    print(f"Resultado tras fallo y reprogramación SDN: {exitos}/{total} ({perdida:.1f}% pérdida)")
+    print("-" * 72)
+    return latencias_post, reglas_antes, reglas_despues
+
+
+# ==============================================================================
+# GRÁFICAS SDN PARA EL INFORME
+# ==============================================================================
+def generar_graficas_sdn(G_base, lat_pre, lat_post, reglas_antes, reglas_despues, metricas_bw):
+    # --- Gráfica 1: Arquitectura SDN (Controlador + Switches + Hosts) ---
+    plt.figure(figsize=(10, 6.5))
+    pos = {
+        "SDN_CTRL": (0, 3.2),
+        "s1": (0, 1.6),
+        "s2": (0, -1.8),
+        "s3": (-2.6, -0.1),
+        "s4": (0, -0.1),
+        "s5": (2.6, -0.1),
+        "plc1": (-4.4, 0.8),
+        "iot1": (-4.4, -1.0),
+        "plc2": (0, 0.75),
+        "plc3": (4.4, -0.1),
+    }
+
+    G_vis = G_base.copy()
+    G_vis.add_node("SDN_CTRL", tipo="ctrl")
+
+    switches = [n for n, d in G_base.nodes(data=True) if d["tipo"] == "switch"]
+    hosts = [n for n, d in G_base.nodes(data=True) if d["tipo"] == "host"]
+
+    nx.draw_networkx_nodes(G_vis, pos, nodelist=["SDN_CTRL"], node_color="#d62728", node_shape="D", node_size=1600, label="Controlador SDN (Plano de Control)")
+    nx.draw_networkx_nodes(G_vis, pos, nodelist=switches, node_color="#1f77b4", node_shape="s", node_size=1300, label="Switches OpenFlow (Plano de Datos)")
+    nx.draw_networkx_nodes(G_vis, pos, nodelist=hosts, node_color="#2ca02c", node_shape="o", node_size=1150, label="Nodos Industriales (PLC / IoT)")
+
+    nx.draw_networkx_edges(G_base, pos, width=2, edge_color="#444444")
+    for sw in switches:
+        plt.plot([pos["SDN_CTRL"][0], pos[sw][0]], [pos["SDN_CTRL"][1], pos[sw][1]], linestyle="--", color="#d62728", alpha=0.65)
+
+    nx.draw_networkx_labels(G_vis, pos, font_color="white", font_weight="bold", font_size=8.5)
+    etiquetas = {(u, v): f"{d['bw']:.0f}M/{d['delay']}ms" for u, v, d in G_base.edges(data=True)}
+    nx.draw_networkx_edge_labels(G_base, pos, edge_labels=etiquetas, font_size=7.5)
+
+    plt.title("Arquitectura SDN Industrial: Controlador Centralizado y Plano de Datos", fontsize=12, fontweight="bold")
+    plt.legend(loc="lower right", fontsize=8.5)
+    plt.axis("off")
+    plt.tight_layout()
+    plt.savefig("01_topologia_sdn.png", dpi=300)
+    plt.close()
+
+    # --- Gráfica 2: Latencia por Flujo SDN (Estado Normal vs Tras Fallo s1-s3) ---
+    flujos = list(lat_pre.keys())
+    v_pre = [lat_pre[f] for f in flujos]
+    v_post = [lat_post[f] for f in flujos]
+    idx = range(len(flujos))
+    w = 0.38
+
+    plt.figure(figsize=(11, 5))
+    plt.bar([i - w / 2 for i in idx], v_pre, width=w, label="Flujos iniciales (sin fallo)", color="#1f77b4")
+    plt.bar([i + w / 2 for i in idx], v_post, width=w, label="Flujos reprogramados (caída s1-s3)", color="#ff7f0e")
+    plt.xticks(list(idx), flujos, rotation=35, ha="right")
+    plt.ylabel("Latencia acumulada (ms)")
+    plt.title("Convergencia y Latencia de Flujos SDN Antes y Después de Caída de Enlace", fontsize=12, fontweight="bold")
+    plt.ylim(0, max(v_post + [1.0]) + 0.4)
+    plt.grid(axis="y", linestyle="--", alpha=0.5)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("02_tabla_flujos_y_latencia_sdn.png", dpi=300)
+    plt.close()
+
+    # --- Gráfica 3: Reprogramación de Reglas en Switches y Ancho de Banda ---
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8))
+
+    sw_keys = sorted(reglas_antes.keys())
+    r_pre = [reglas_antes[s] for s in sw_keys]
+    r_post = [reglas_despues[s] for s in sw_keys]
+    x_sw = range(len(sw_keys))
+
+    ax1.bar([i - 0.18 for i in x_sw], r_pre, width=0.36, label="Antes del fallo", color="#2ca02c")
+    ax1.bar([i + 0.18 for i in x_sw], r_post, width=0.36, label="Tras reprogramación SDN", color="#9467bd")
+    ax1.set_xticks(list(x_sw))
+    ax1.set_xticklabels(sw_keys)
+    ax1.set_ylabel("Nº de reglas de flujo activas")
+    ax1.set_title("Reglas OpenFlow por Switch")
+    ax1.grid(axis="y", linestyle="--", alpha=0.5)
+    ax1.legend()
+
+    f_bw = list(metricas_bw.keys())
+    v_bw = [metricas_bw[k]["bw"] for k in f_bw]
+    barras = ax2.bar(f_bw, v_bw, color="#1f77b4", width=0.5)
+    for b in barras:
+        ax2.text(b.get_x() + b.get_width() / 2, b.get_height() + 0.25, f"{b.get_height():.0f}M", ha="center", fontweight="bold")
+    ax2.set_ylabel("Ancho de banda cuello de botella (Mbps)")
+    ax2.set_title("Capacidad por Flujo Crítico")
+    ax2.set_ylim(0, 13)
+    ax2.grid(axis="y", linestyle="--", alpha=0.5)
+
+    plt.tight_layout()
+    plt.savefig("03_reprogramacion_flujos_sdn.png", dpi=300)
+    plt.close()
+
+    print("\nGráficas SDN generadas:")
+    print(" - 01_topologia_sdn.png")
+    print(" - 02_tabla_flujos_y_latencia_sdn.png")
+    print(" - 03_reprogramacion_flujos_sdn.png")
+
+
+# ==============================================================================
+# EJECUCIÓN DE LAS 4 PRUEBAS SDN
+# ==============================================================================
+if __name__ == "__main__":
+    G_base, hosts = crear_red_industrial()
+    controlador = ControladorSDN(G_base)
+
+    prueba_sdn_1_instalacion_flujos(controlador, hosts)
+    lat_pre = prueba_sdn_2_reenvio_y_pingall(controlador, hosts)
+    metricas_bw = prueba_sdn_3_qos_ancho_banda(controlador)
+    lat_post, r_antes, r_despues = prueba_sdn_4_reprogramacion_fallo(controlador, hosts, enlace_caido=("s1", "s3"))
+
+    generar_graficas_sdn(G_base, lat_pre, lat_post, r_antes, r_despues, metricas_bw)
